@@ -1,0 +1,173 @@
+"""Orquestrador diário: coleta -> apura índices m-1 -> calcula CVU -> gera Excel.
+
+Uso:  python main.py            (rodada completa)
+      python main.py --so-coleta
+"""
+import argparse
+import datetime as dt
+import sys
+import traceback
+
+import yaml
+
+import cme
+import collectors
+import cvu as cvu_engine
+import db
+import rules
+from pathlib import Path
+
+BASE = Path(__file__).parent
+SAIDA_XLSX = BASE / "output" / "CVU_atualizado.xlsx"
+
+
+def coletar_tudo(con):
+    cfg = yaml.safe_load((BASE / "config" / "tickers.yaml").read_text(encoding="utf-8"))
+    erros = []
+
+    # 1) CME settlements (oficial, gratuito): HH, Brent, JKM, TTF, NBP, carvão API2
+    gbpusd = None
+    try:
+        regs_fx = collectors.coletar_yahoo("GBPUSD=X", "gbpusd", "US$/GBP")
+        db.gravar_cotacoes(con, regs_fx)
+        gbpusd = regs_fx[-1][2]
+    except Exception as e:
+        print(f"[aviso] gbpusd: {e}")
+    cme_ok = set()
+    try:
+        regs = cme.coletar_cme_settlements(gbpusd=gbpusd)
+        db.gravar_cotacoes(con, regs)
+        cme_ok = {r[1] for r in regs}
+        print(f"[ok]   cme settlements: {sorted(cme_ok)}")
+    except Exception as e:
+        print(f"[erro] cme settlements: {e} -> usando Yahoo")
+
+    tarefas = [
+        ("ptax", lambda: collectors.coletar_ptax()),
+        ("hh", lambda: collectors.coletar_yahoo("NG=F", "hh", "US$/MMBTU")),
+        ("brent", lambda: collectors.coletar_yahoo("BZ=F", "brent", "US$/bbl")),
+        ("ttf", lambda: collectors.coletar_yahoo("TTF=F", "ttf", "EUR/MWh")),
+        ("jkm", lambda: collectors.coletar_yahoo("JKM=F", "jkm", "US$/MMBTU")),
+        ("eurusd", lambda: collectors.coletar_yahoo("EURUSD=X", "eurusd", "US$/EUR")),
+        ("diesel", lambda: collectors.coletar_anp_diesel()),
+    ]
+    for nome, fn in tarefas:
+        if nome in cme_ok and nome not in ("ptax", "eurusd", "diesel"):
+            continue  # já coberto pelo settlement oficial CME
+        try:
+            regs = fn()
+            db.gravar_cotacoes(con, regs)
+            print(f"[ok]   {nome}: {len(regs)} registros")
+        except Exception as e:
+            erros.append((nome, str(e)))
+            print(f"[erro] {nome}: {e}")
+
+    # fallback EIA para hh/brent se yahoo falhou
+    falhos = {n for n, _ in erros}
+    if "hh" in falhos:
+        try:
+            db.gravar_cotacoes(con, collectors.coletar_eia("NG.RNGWHHD.D", "hh", "US$/MMBTU"))
+            print("[ok]   hh via EIA (fallback)")
+        except Exception as e:
+            print(f"[erro] hh fallback EIA: {e}")
+    if "brent" in falhos:
+        try:
+            db.gravar_cotacoes(con, collectors.coletar_eia("PET.RBRTE.D", "brent", "US$/bbl"))
+            print("[ok]   brent via EIA (fallback)")
+        except Exception as e:
+            print(f"[erro] brent fallback EIA: {e}")
+    return erros
+
+
+def gerar_excel(indices, resultados):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+
+    SAIDA_XLSX.parent.mkdir(parents=True, exist_ok=True)
+    wb = Workbook()
+
+    ws = wb.active
+    ws.title = "INDICES"
+    ws.append(["Competência (m-1)", indices["competencia"]])
+    ws.append(["Atualizado em", dt.datetime.now().strftime("%Y-%m-%d %H:%M")])
+    ws.append([])
+    ws.append(["Ticker", "Valor apurado", "Unidade", "Regra REN 1093/2024"])
+    linhas = [
+        ("PTAX", indices.get("ptax"), "R$/US$", "média mensal venda m-1"),
+        ("HH", indices.get("hh"), "US$/MMBTU", "fechamento antepenúltimo DU m-1"),
+        ("Brent", indices.get("brent"), "US$/MMBTU", "média mensal m-1 (÷5,8 de US$/bbl)"),
+        ("Brent (bbl)", indices.get("brent_bbl"), "US$/bbl", "média mensal m-1"),
+        ("NBP", indices.get("nbp"), "US$/MMBTU", "média mensal DU m-1"),
+        ("JKM", indices.get("jkm"), "US$/MMBTU", "média mensal DU m-1"),
+        ("TTF", indices.get("ttf"), "US$/MMBTU", "média mensal DU m-1"),
+        ("Diesel", indices.get("diesel"), "R$/L", "média mensal ANP m-1"),
+        ("Óleo Comb.", indices.get("oleo_combustivel"), "R$/kg", "média mensal ANP m-1"),
+    ]
+    for ln in linhas:
+        ws.append(list(ln))
+    for c in ws[4]:
+        c.font = Font(bold=True)
+        c.fill = PatternFill("solid", start_color="DDEBF7")
+    ws.column_dimensions["A"].width = 14
+    ws.column_dimensions["B"].width = 16
+    ws.column_dimensions["D"].width = 38
+
+    for modo in ["conjuntural", "estrutural", "merchant"]:
+        ws2 = wb.create_sheet(modo.upper())
+        ws2.append(["CODIGO", "USINA", "TIPO COMB", "P_Ref (R$)", "CVU (R$/MWh)"])
+        for c in ws2[1]:
+            c.font = Font(bold=True)
+            c.fill = PatternFill("solid", start_color="DDEBF7")
+        for r in resultados:
+            if r["modo"] != modo:
+                continue
+            ws2.append([
+                r["codigo"], r["usina"], r["tipo_comb"],
+                round(r["p_ref"], 4) if r["p_ref"] is not None else "n/d",
+                round(r["cvu"], 2) if r["cvu"] is not None else "n/d",
+            ])
+        ws2.column_dimensions["B"].width = 28
+        for col in "CDE":
+            ws2.column_dimensions[col].width = 16
+
+    wb.save(SAIDA_XLSX)
+    print(f"[ok]   Excel gerado: {SAIDA_XLSX}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--so-coleta", action="store_true")
+    args = ap.parse_args()
+
+    con = db.conectar()
+    print(f"=== CVU Monitor - {dt.datetime.now():%Y-%m-%d %H:%M} ===")
+    erros = coletar_tudo(con)
+    if args.so_coleta:
+        return
+
+    indices = rules.apurar_indices(con)
+    print("\nÍndices m-1 apurados:", {k: (round(v, 4) if isinstance(v, float) else v) for k, v in indices.items()})
+
+    resultados = cvu_engine.calcular_cvu(indices)
+    hoje = dt.date.today().isoformat()
+    con.executemany(
+        "INSERT OR REPLACE INTO cvu_calculado (data_calculo,competencia,modo,codigo,usina,p_ref,cvu)"
+        " VALUES (?,?,?,?,?,?,?)",
+        [(hoje, indices["competencia"], r["modo"], r["codigo"], r["usina"], r["p_ref"], r["cvu"])
+         for r in resultados],
+    )
+    con.commit()
+    gerar_excel(indices, resultados)
+
+    if erros:
+        print("\nAVISO - coletores com falha (rodada seguiu com dados existentes):")
+        for n, e in erros:
+            print(f"  - {n}: {e}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)

@@ -1,0 +1,76 @@
+# Configuração das fontes de dados por ticker
+# Cada ticker tem: fonte primária, fallback, e regra de apuração regulatória (REN 1093/2024)
+
+ptax:
+  descricao: "Taxa de câmbio venda USD/BRL - BACEN"
+  fonte: bcb_olinda          # API oficial, gratuita, acurácia 100%
+  regra: media_mensal_m1     # média mensal da venda do mês m-1
+
+hh:
+  descricao: "Henry Hub NG1 - NYMEX Final Settlement"
+  fonte: yahoo
+  simbolo: "NG=F"
+  fallback: eia              # requer EIA_API_KEY (gratuita)
+  eia_series: "NG.RNGWHHD.D"
+  regra: antepenultimo_du_m1 # fechamento no antepenúltimo dia útil de m-1
+  unidade: "US$/MMBTU"
+
+brent:
+  descricao: "Brent Dated (proxy: ICE Brent futures / EIA spot)"
+  fonte: yahoo
+  simbolo: "BZ=F"
+  fallback: eia
+  eia_series: "PET.RBRTE.D"
+  regra: media_mensal_m1
+  unidade: "US$/bbl"
+  conversao_mmbtu: 5.8       # 1 bbl = 5.8 MMBTU
+
+ttf:
+  descricao: "Dutch TTF (proxy: ICE Endex front-month via Yahoo)"
+  fonte: yahoo
+  simbolo: "TTF=F"           # EUR/MWh -> converter p/ US$/MMBTU
+  regra: media_mensal_m1
+  conversao: eur_mwh_para_usd_mmbtu
+
+jkm:
+  descricao: "Platts JKM (proxy: futuro CME JKM, liquida contra o Platts)"
+  fonte: yahoo
+  simbolo: "JKM=F"           # se indisponível, usar calibração TTF + spread
+  fallback: ttf_spread       # JKM ≈ TTF + spread calibrado mensalmente
+  regra: media_mensal_m1
+  unidade: "US$/MMBTU"
+
+nbp:
+  descricao: "UK NBP (proxy: ICE NBP via spread vs TTF)"
+  fonte: ttf_spread          # NBP ≈ TTF - spread calibrado (mercados arbitram)
+  regra: media_mensal_m1
+  unidade: "US$/MMBTU"
+
+eurusd:
+  descricao: "EUR/USD para conversão TTF"
+  fonte: yahoo
+  simbolo: "EURUSD=X"
+
+gbpusd:
+  descricao: "GBP/USD para conversão NBP (p/therm)"
+  fonte: yahoo
+  simbolo: "GBPUSD=X"
+
+oleo_combustivel:
+  descricao: "Óleo Combustível A1 - preço médio ponderado produtores/importadores"
+  fonte: anp                 # dados abertos ANP, acurácia 100%
+  dataset: "preco-produtor-importador"
+  regra: media_mensal_m1
+  unidade: "R$/kg"
+
+diesel:
+  descricao: "Óleo Diesel - preço médio de distribuição local/estadual"
+  fonte: anp
+  dataset: "shlp-semanal"    # levantamento de preços ANP
+  regra: media_mensal_m1
+  unidade: "R$/L"
+
+# Fatores de calibração (atualizados automaticamente por calibrate.py
+# comparando proxy vs valor oficial CCEE do mês fechado)
+calibracao:
+  arquivo: data/calibracao.json
